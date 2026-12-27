@@ -1,0 +1,24 @@
+"""Make policyengine-core list parameter files in name order.
+
+policyengine-core 3.23.3 uprates parameters in the order it lists their files.
+That order varies between machines, and in some orders benefit amounts are not
+uprated. Import this module before policyengine_uk. The change stays in place,
+as each Simulation can load the parameters again.
+"""
+
+import os
+
+from policyengine_core.parameters import parameter_node
+
+
+class _FilesInNameOrder:
+    """The os module, with listdir in name order."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def listdir(self, path):
+        return sorted(os.listdir(path))
+
+
+parameter_node.os = _FilesInNameOrder()

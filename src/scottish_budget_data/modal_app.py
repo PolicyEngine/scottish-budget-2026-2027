@@ -10,19 +10,32 @@ Calculates all 7 reforms:
 - scp_baby_boost
 """
 
+from pathlib import Path
+
 import modal
 
 app = modal.App("scottish-budget-api")
 
 # Create image with all dependencies
-# Pin policyengine-uk to 2.72.2 for contrib.scotland.scottish_child_payment support
+# requirements-modal.txt pins policyengine-uk to 2.72.2 for
+# contrib.scotland.scottish_child_payment support, and policyengine-core to
+# 3.23.3, as 2.72.2 does not run on newer releases such as 3.26.3.
 image = (
     modal.Image.debian_slim(python_version="3.13")
-    .pip_install(
-        "flask",
-        "flask-cors",
-        "asgiref",
-        "policyengine-uk==2.72.2",
+    .pip_install_from_requirements(
+        str(Path(__file__).with_name("requirements-modal.txt"))
+    )
+    .add_local_file(
+        Path(__file__).with_name("number_inputs.py"),
+        "/root/scottish_budget_data/number_inputs.py",
+    )
+    .add_local_file(
+        Path(__file__).with_name("parameter_order.py"),
+        "/root/scottish_budget_data/parameter_order.py",
+    )
+    .add_local_file(
+        Path(__file__).with_name("request_inputs.py"),
+        "/root/scottish_budget_data/request_inputs.py",
     )
 )
 
@@ -37,7 +50,21 @@ def flask_app():
     """Serve the Flask API via Modal."""
     from flask import Flask, request, jsonify
     from flask_cors import CORS
+
+    import scottish_budget_data.parameter_order  # noqa: F401 (must come before policyengine_uk)
     from policyengine_uk import Simulation
+    from policyengine_uk.tax_benefit_system import system
+    from scottish_budget_data.number_inputs import (
+        NumberInputError,
+        read_number_inputs,
+    )
+    from scottish_budget_data.request_inputs import (
+        read_ages,
+        read_body,
+        read_number,
+        read_optional_number,
+        read_year,
+    )
 
     flask_app = Flask(__name__)
     CORS(flask_app)
@@ -74,10 +101,11 @@ def flask_app():
 
     def create_situation(inputs: dict, year: int) -> dict:
         """Create a PolicyEngine situation from inputs."""
-        employment_income = inputs.get("employment_income", 30000)
+        employment_income = read_optional_number(
+            inputs.get("employment_income", 30000), "employment_income"
+        )
         is_married = inputs.get("is_married", False)
-        partner_income = inputs.get("partner_income", 0)
-        children_ages = inputs.get("children_ages", [])
+        children_ages = read_ages(inputs)
 
         people = {
             "adult1": {
@@ -90,7 +118,11 @@ def flask_app():
         if is_married:
             people["adult2"] = {
                 "age": {year: 33},
-                "employment_income": {year: partner_income},
+                "employment_income": {
+                    year: read_optional_number(
+                        inputs.get("partner_income", 0), "partner_income"
+                    )
+                },
             }
             members.append("adult2")
 
@@ -99,13 +131,14 @@ def flask_app():
             people[child_id] = {"age": {year: age}}
             members.append(child_id)
 
-        return {
+        household = {
             "people": people,
             "benunits": {"benunit": {"members": members}},
             "households": {
                 "household": {"members": members, "region": {year: "SCOTLAND"}}
             },
         }
+        return read_number_inputs(household, system)
 
     def create_vectorized_situation(inputs: dict, year: int, income_levels: list) -> dict:
         """Create a vectorized situation with multiple households at different income levels.
@@ -115,8 +148,14 @@ def flask_app():
         import numpy as np
 
         is_married = inputs.get("is_married", False)
-        partner_income = inputs.get("partner_income", 0)
-        children_ages = inputs.get("children_ages", [])
+        if is_married:
+            partner_income = float(
+                read_number(inputs.get("partner_income", 0), "partner_income")
+            )
+        children_ages = [
+            int(read_number(age, f"children_ages[{index}]"))
+            for index, age in enumerate(read_ages(inputs))
+        ]
         n_households = len(income_levels)
 
         people = {}
@@ -137,23 +176,24 @@ def flask_app():
                 adult2_id = f"adult2_{i}"
                 people[adult2_id] = {
                     "age": {year: 33},
-                    "employment_income": {year: float(partner_income)},
+                    "employment_income": {year: partner_income},
                 }
                 members.append(adult2_id)
 
             for j, age in enumerate(children_ages):
                 child_id = f"child{j}_{i}"
-                people[child_id] = {"age": {year: int(age)}}
+                people[child_id] = {"age": {year: age}}
                 members.append(child_id)
 
             benunits[f"benunit_{i}"] = {"members": members}
             households[hh_id] = {"members": members, "region": {year: "SCOTLAND"}}
 
-        return {
+        household = {
             "people": people,
             "benunits": benunits,
             "households": households,
         }
+        return read_number_inputs(household, system)
 
     def calculate_vectorized_by_income(inputs: dict, year: int, receives_uc: bool) -> list:
         """Calculate impacts for 100 income levels using vectorization.
@@ -333,8 +373,8 @@ def flask_app():
     def calculate():
         """Calculate household impact from all 7 Scottish Budget reforms."""
         try:
-            inputs = request.get_json()
-            year = inputs.get("year", 2027)
+            inputs = read_body(request.get_json(silent=True))
+            year = read_year(inputs, default=2027)
             situation = create_situation(inputs, year)
             receives_uc = inputs.get("receives_uc", True)
 
@@ -418,6 +458,8 @@ def flask_app():
                 "year": year,
             })
 
+        except NumberInputError as e:
+            return jsonify({"error": str(e)}), 400
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -502,7 +544,7 @@ def flask_app():
         by_income is now a separate endpoint to keep this fast.
         """
         try:
-            inputs = request.get_json()
+            inputs = read_body(request.get_json(silent=True))
             receives_uc = inputs.get("receives_uc", True)
 
             # Calculate for all years (sequential - each year is fast)
@@ -512,6 +554,8 @@ def flask_app():
             return jsonify({
                 "yearly": yearly_data,
             })
+        except NumberInputError as e:
+            return jsonify({"error": str(e)}), 400
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -521,15 +565,17 @@ def flask_app():
     def calculate_by_income():
         """Separate endpoint for by_income data (vectorized 50 income levels)."""
         try:
-            inputs = request.get_json()
+            inputs = read_body(request.get_json(silent=True))
             receives_uc = inputs.get("receives_uc", True)
-            year = inputs.get("year", 2027)
+            year = read_year(inputs, default=2027)
 
             by_income_data = calculate_vectorized_by_income(inputs, year, receives_uc)
 
             return jsonify({
                 "by_income": by_income_data,
             })
+        except NumberInputError as e:
+            return jsonify({"error": str(e)}), 400
         except Exception as e:
             import traceback
             traceback.print_exc()
