@@ -3,9 +3,29 @@
 Uses policyengine_uk locally to calculate reform impacts for all 7 reforms.
 """
 
+import sys
+from pathlib import Path
+
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from policyengine_uk import Simulation
+
+if __name__ == "__main__":  # find the package when this file is run directly
+    sys.path.insert(0, str(Path(__file__).parents[1]))
+
+import scottish_budget_data.parameter_order  # noqa: E402, F401 (must come before policyengine_uk)
+from policyengine_uk import Simulation  # noqa: E402
+from policyengine_uk.tax_benefit_system import system  # noqa: E402
+
+from scottish_budget_data.number_inputs import (  # noqa: E402
+    NumberInputError,
+    read_number_inputs,
+)
+from scottish_budget_data.request_inputs import (  # noqa: E402
+    read_ages,
+    read_body,
+    read_optional_number,
+    read_year,
+)
 
 app = Flask(__name__)
 CORS(app)
@@ -45,10 +65,11 @@ def get_cpi_uprating_factor(base_year: int, target_year: int) -> float:
 
 def create_situation(inputs: dict, year: int) -> dict:
     """Create a PolicyEngine situation from inputs."""
-    employment_income = inputs.get("employment_income", 30000)
+    employment_income = read_optional_number(
+        inputs.get("employment_income", 30000), "employment_income"
+    )
     is_married = inputs.get("is_married", False)
-    partner_income = inputs.get("partner_income", 0)
-    children_ages = inputs.get("children_ages", [])
+    children_ages = read_ages(inputs)
 
     people = {
         "adult1": {
@@ -61,7 +82,11 @@ def create_situation(inputs: dict, year: int) -> dict:
     if is_married:
         people["adult2"] = {
             "age": {year: 33},
-            "employment_income": {year: partner_income},
+            "employment_income": {
+                year: read_optional_number(
+                    inputs.get("partner_income", 0), "partner_income"
+                )
+            },
         }
         members.append("adult2")
 
@@ -70,13 +95,14 @@ def create_situation(inputs: dict, year: int) -> dict:
         people[child_id] = {"age": {year: age}}
         members.append(child_id)
 
-    return {
+    household = {
         "people": people,
         "benunits": {"benunit": {"members": members}},
         "households": {
             "household": {"members": members, "region": {year: "SCOTLAND"}}
         },
     }
+    return read_number_inputs(household, system)
 
 
 def apply_basic_rate_uplift(sim: Simulation, year: int) -> None:
@@ -161,8 +187,8 @@ def disable_scp_baby_boost(sim: Simulation, year: int) -> None:
 def calculate():
     """Calculate household impact from all 7 Scottish Budget reforms."""
     try:
-        inputs = request.get_json()
-        year = inputs.get("year", 2026)
+        inputs = read_body(request.get_json(silent=True))
+        year = read_year(inputs, default=2026)
         situation = create_situation(inputs, year)
         receives_uc = inputs.get("receives_uc", True)
 
@@ -268,6 +294,8 @@ def calculate():
             "year": year,
         })
 
+    except NumberInputError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -277,8 +305,7 @@ def calculate():
 def create_situation_with_axes(inputs: dict, year: int, earnings_count: int = 31) -> dict:
     """Create a PolicyEngine situation with axes for vectorized earnings variation."""
     is_married = inputs.get("is_married", False)
-    partner_income = inputs.get("partner_income", 0)
-    children_ages = inputs.get("children_ages", [])
+    children_ages = read_ages(inputs)
 
     people = {
         "adult1": {
@@ -290,7 +317,11 @@ def create_situation_with_axes(inputs: dict, year: int, earnings_count: int = 31
     if is_married:
         people["adult2"] = {
             "age": {year: 33},
-            "employment_income": {year: partner_income},
+            "employment_income": {
+                year: read_optional_number(
+                    inputs.get("partner_income", 0), "partner_income"
+                )
+            },
         }
         members.append("adult2")
 
@@ -299,7 +330,7 @@ def create_situation_with_axes(inputs: dict, year: int, earnings_count: int = 31
         people[child_id] = {"age": {year: age}}
         members.append(child_id)
 
-    return {
+    household = {
         "people": people,
         "benunits": {"benunit": {"members": members}},
         "households": {
@@ -313,14 +344,15 @@ def create_situation_with_axes(inputs: dict, year: int, earnings_count: int = 31
             "period": year,
         }]],
     }
+    return read_number_inputs(household, system)
 
 
 @app.route("/calculate-variation", methods=["POST"])
 def calculate_variation():
     """Calculate household impact across earnings range for chart display."""
     try:
-        inputs = request.get_json()
-        year = inputs.get("year", 2027)
+        inputs = read_body(request.get_json(silent=True))
+        year = read_year(inputs, default=2027)
         receives_uc = inputs.get("receives_uc", True)
         earnings_count = 201  # 0 to 200k in 1k steps
 
@@ -388,6 +420,8 @@ def calculate_variation():
 
         return jsonify({"data": results})
 
+    except NumberInputError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
         import traceback
         traceback.print_exc()
